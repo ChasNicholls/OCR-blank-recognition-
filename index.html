@@ -1,0 +1,269 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tile OCR with Blank ($) Detection</title>
+<script src="https://cdn.jsdelivr.net/npm/tesseract.js@5.1.1/dist/tesseract.min.js"></script>
+<style>
+  body{font-family:system-ui,-apple-system,Segoe UI,Roboto,Helvetica,Arial,sans-serif;margin:16px}
+  .row{display:flex;gap:12px;flex-wrap:wrap}
+  figure{margin:0}
+  figcaption{font-size:12px;color:#666;margin:4px 0 8px}
+  img,canvas{max-width:100%;height:auto;border:1px solid #ddd;border-radius:6px;background:#fafafa}
+  #log{white-space:pre-wrap;background:#111;color:#0f0;padding:8px;border-radius:6px;min-height:80px}
+  .pill{display:inline-block;background:#f3f5f8;border:1px solid #d7dbe0;border-radius:999px;padding:6px 10px;margin:4px 6px 0 0}
+  label{font-size:12px;color:#555}
+  input[type="number"]{width:64px;border:none;background:transparent;color:#111}
+  .big{font-size:20px}
+</style>
+</head>
+<body>
+<h2>Tile OCR with Blank ($) Detection</h2>
+<p class="big">Now detects blank yellow tiles and inserts <strong>$</strong> in the output.</p>
+
+<input type="file" id="file" accept="image/*">
+<div class="pill"><label>Crop bottom (px): <input id="crop" type="number" min="0" value="240"></label></div>
+
+<div class="row" style="margin-top:10px">
+  <figure>
+    <figcaption>Original</figcaption>
+    <img id="preview" alt="preview">
+  </figure>
+  <figure>
+    <figcaption>Processed (OCR input view)</figcaption>
+    <canvas id="processed"></canvas>
+  </figure>
+</div>
+
+<h3>Detected Rack</h3>
+<pre id="rack">—</pre>
+
+<h3>Debug Log</h3>
+<pre id="log"></pre>
+
+<script>
+const log = (...a)=>{ const el=document.getElementById('log'); el.textContent += a.join(' ') + "\n"; console.log(...a); };
+
+function rgb2hsv(r,g,b){
+  r/=255; g/=255; b/=255;
+  const max=Math.max(r,g,b), min=Math.min(r,g,b), d=max-min;
+  let h=0, s=max===0?0:d/max, v=max;
+  if(d!==0){
+    switch(max){
+      case r: h=((g-b)/d)%6; break;
+      case g: h=(b-r)/d+2; break;
+      case b: h=(r-g)/d+4; break;
+    }
+    h*=60; if(h<0) h+=360;
+  }
+  return {h, s:s*100, v:v*100};
+}
+
+function toCanvasFromImage(img, cropBottomPx){
+  const w = img.naturalWidth, h = img.naturalHeight;
+  let sx=0, sy=0, sw=w, sh=h;
+  if(cropBottomPx>0 && cropBottomPx < h){ sy = h - cropBottomPx; sh = cropBottomPx; }
+  const c = document.createElement('canvas');
+  c.width = sw; c.height = sh;
+  const ctx = c.getContext('2d', { willReadFrequently: true });
+  ctx.imageSmoothingEnabled = true;
+  ctx.drawImage(img, sx, sy, sw, sh, 0, 0, sw, sh);
+  return c;
+}
+
+function estimateYellowHue(canvas){
+  const {width:w,height:h} = canvas;
+  const ctx = canvas.getContext('2d', { willReadFrequently:true });
+  const { data } = ctx.getImageData(0,0,w,h);
+  const bins = new Array(181).fill(0);
+  for(let i=0;i<data.length;i+=16){
+    const r=data[i], g=data[i+1], b=data[i+2];
+    const {h,s,v} = rgb2hsv(r,g,b);
+    if(s>25 && v>65){
+      const hh = Math.round(Math.min(180, Math.max(0, h)));
+      bins[hh]++;
+    }
+  }
+  let peak=0, peakIdx=-1;
+  for(let i=0;i<bins.length;i++){
+    if(bins[i]>peak){ peak=bins[i]; peakIdx=i; }
+  }
+  return {peakHue: peakIdx, strength: peak};
+}
+
+// Build a yellow mask and find connected components (each tile)
+function findTiles(canvasIn){
+  const w = canvasIn.width, h = canvasIn.height;
+  const ctx = canvasIn.getContext('2d', { willReadFrequently:true });
+  const img = ctx.getImageData(0,0,w,h);
+  const d = img.data;
+
+  const {peakHue, strength} = estimateYellowHue(canvasIn);
+  let H_MIN = 40, H_MAX = 70, S_MIN = 25, V_MIN = 55;
+  if(peakHue>=35 && peakHue<=75 && strength>200){
+    H_MIN = peakHue - 15; H_MAX = peakHue + 15;
+  }
+  // mask
+  const mask = new Uint8Array(w*h);
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      const i = (y*w + x)*4;
+      const {h:hh, s, v} = rgb2hsv(d[i], d[i+1], d[i+2]);
+      const isYellow = (hh>=H_MIN && hh<=H_MAX && s>=S_MIN && v>=V_MIN);
+      mask[y*w + x] = isYellow ? 1 : 0;
+    }
+  }
+  // connected components via flood fill
+  const visited = new Uint8Array(w*h);
+  const tiles = [];
+  const stack = [];
+  const MIN_AREA = Math.max(1000, Math.floor(w*h*0.002)); // robust minimum
+
+  for(let y=0;y<h;y++){
+    for(let x=0;x<w;x++){
+      const idx = y*w + x;
+      if(mask[idx] && !visited[idx]){
+        let minx=x,maxx=x,miny=y,maxy=y, area=0;
+        stack.length=0; stack.push(idx); visited[idx]=1;
+        while(stack.length){
+          const p = stack.pop();
+          const py = Math.floor(p / w), px = p % w;
+          area++;
+          if(px<minx)minx=px; if(px>maxx)maxx=px;
+          if(py<miny)miny=py; if(py>maxy)maxy=py;
+          // 4-neighbors
+          const nb = [p-1, p+1, p-w, p+w];
+          for(const q of nb){
+            if(q<0 || q>=w*h) continue;
+            if(visited[q]) continue;
+            if(mask[q]){ visited[q]=1; stack.push(q); }
+          }
+        }
+        const bw = (maxx-minx+1), bh = (maxy-miny+1);
+        const aspect = bw/bh;
+        if(area>=MIN_AREA && aspect>0.6 && aspect<1.6){
+          tiles.push({x:minx, y:miny, w:bw, h:bh});
+        }
+      }
+    }
+  }
+  // sort left-to-right
+  tiles.sort((a,b)=>a.x-b.x);
+  return tiles;
+}
+
+// Create a "letters only" black-on-white canvas for OCR view
+function preprocessLetters(canvasIn){
+  const w = canvasIn.width, h = canvasIn.height;
+  const out = document.createElement('canvas');
+  out.width=w; out.height=h;
+  const octx = out.getContext('2d', { willReadFrequently:true });
+  octx.drawImage(canvasIn,0,0);
+  const img = octx.getImageData(0,0,w,h);
+  const d = img.data;
+  for(let i=0;i<d.length;i+=4){
+    const lum = 0.2126*d[i] + 0.7152*d[i+1] + 0.0722*d[i+2];
+    const black = lum < 90;
+    d[i] = black ? 0 : 255;
+    d[i+1] = black ? 0 : 255;
+    d[i+2] = black ? 0 : 255;
+  }
+  octx.putImageData(img,0,0);
+  return out;
+}
+
+async function recognizeTileChar(tileCanvas){
+  // Single char mode to improve accuracy
+  const options = {
+    tessedit_char_whitelist: 'ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+    psm: 10, // single char
+  };
+  const { data: { text } } = await Tesseract.recognize(tileCanvas, 'eng', options);
+  return (text || '').trim().toUpperCase().replace(/[^A-Z]/g,'');
+}
+
+async function processImage(imgEl){
+  const cropPx = parseInt(document.getElementById('crop').value || '0', 10);
+  const cropped = toCanvasFromImage(imgEl, cropPx);
+  // upscale for stability
+  const up = document.createElement('canvas');
+  up.width = cropped.width*2; up.height = cropped.height*2;
+  const uctx = up.getContext('2d'); uctx.imageSmoothingEnabled = true;
+  uctx.drawImage(cropped,0,0,up.width,up.height);
+
+  const tiles = findTiles(up);
+  log('tiles found:', tiles.length, JSON.stringify(tiles));
+  const lettersOnly = preprocessLetters(up);
+  // show processed overview
+  const procCanvas = document.getElementById('processed');
+  procCanvas.width = lettersOnly.width; procCanvas.height = lettersOnly.height;
+  procCanvas.getContext('2d').drawImage(lettersOnly,0,0);
+
+  if(!tiles.length){
+    document.getElementById('rack').textContent = '(no tiles found)';
+    return;
+  }
+
+  const octx = lettersOnly.getContext('2d', { willReadFrequently:true });
+  const img = octx.getImageData(0,0,lettersOnly.width,lettersOnly.height);
+  const d = img.data;
+
+  // For each tile bbox, evaluate black pixel ratio; if low -> '$', else OCR per tile
+  const results = [];
+  for(const t of tiles){
+    const pad = Math.round(Math.min(t.w,t.h)*0.12); // slight padding inwards
+    const x = Math.max(0, t.x+pad), y = Math.max(0, t.y+pad);
+    const w = Math.max(1, t.w - pad*2), h = Math.max(1, t.h - pad*2);
+
+    let black=0, total=w*h;
+    for(let yy=y; yy<y+h; yy++){
+      let offset = (yy*lettersOnly.width + x)*4;
+      for(let xx=0; xx<w; xx++){
+        const lum = 0.2126*d[offset] + 0.7152*d[offset+1] + 0.0722*d[offset+2];
+        const isBlack = lum < 10; // already binarized; 0 is black
+        if(isBlack) black++;
+        offset += 4;
+      }
+    }
+    const ratio = black / total;
+    log('tile ratio black', ratio.toFixed(4), 'bbox', JSON.stringify(t));
+    if(ratio < 0.005){ // ~<0.5% black pixels -> treat as blank
+      results.push('$');
+    }else{
+      // crop tile to a temp canvas for single-char OCR
+      const tile = document.createElement('canvas');
+      tile.width=w; tile.height=h;
+      tile.getContext('2d').drawImage(lettersOnly, x, y, w, h, 0, 0, w, h);
+      try{
+        const ch = await recognizeTileChar(tile);
+        results.push(ch || '$'); // if OCR returns empty, fallback to '$'
+      }catch(e){
+        log('OCR tile error:', e.message || e);
+        results.push('$');
+      }
+    }
+  }
+
+  document.getElementById('rack').textContent = results.join('');
+}
+
+document.getElementById('file').addEventListener('change', (e)=>{
+  const f = e.target.files && e.target.files[0];
+  if(!f){ log('No file'); return; }
+  const fr = new FileReader();
+  fr.onload = ()=>{
+    const dataURL = fr.result;
+    const img = new Image();
+    img.onload = ()=>{
+      log('Image loaded:', img.naturalWidth + 'x' + img.naturalHeight);
+      document.getElementById('preview').src = dataURL;
+      processImage(img);
+    };
+    img.src = dataURL;
+  };
+  fr.readAsDataURL(f);
+});
+</script>
+</body>
+</html>
